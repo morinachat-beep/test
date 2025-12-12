@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Tracking Particles</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: sans-serif; }
+        #info {
+            position: absolute; top: 10px; width: 100%; text-align: center;
+            color: white; pointer-events: none; z-index: 2;
+            text-shadow: 0 0 5px #000;
+        }
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #00ffff; font-size: 24px; font-weight: bold; pointer-events: none;
+        }
+        video { display: none; } /* On cache la vidéo brute */
+    </style>
+</head>
+<body>
+
+    <div id="info">👋 Montrez votre main à la caméra pour repousser les particules</div>
+    <div id="loading">Chargement de l'IA (MediaPipe)...</div>
+    
+    <video id="webcam" style="display:none" autoplay playsinline></video>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- 1. CONFIGURATION DE LA SCÈNE THREE.JS ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x050505, 0.002);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 100;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Création d'un curseur rouge pour visualiser où l'IA voit votre main
+        const handCursor = new THREE.Mesh(
+            new THREE.SphereGeometry(2, 16, 16),
+            new THREE.MeshBasicMaterial({ color: 0xff0000 })
+        );
+        scene.add(handCursor);
+
+        // --- 2. SYSTÈME DE PARTICULES ---
+        const particleCount = 6000;
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(particleCount * 3);
+        const initialPositions = [];
+
+        for (let i = 0; i < particleCount; i++) {
+            const x = (Math.random() - 0.5) * 250;
+            const y = (Math.random() - 0.5) * 150;
+            const z = (Math.random() - 0.5) * 100; // Moins de profondeur pour mieux interagir
+            positions[i * 3] = x;
+            positions[i * 3 + 1] = y;
+            positions[i * 3 + 2] = z;
+            initialPositions.push({x, y, z});
+        }
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        // Texture simple
+        function getTexture() {
+            const c = document.createElement('canvas'); c.width=32; c.height=32;
+            const ctx = c.getContext('2d');
+            const g = ctx.createRadialGradient(16,16,0,16,16,16);
+            g.addColorStop(0,'rgba(255,255,255,1)');
+            g.addColorStop(1,'rgba(0,0,0,0)');
+            ctx.fillStyle = g; ctx.fillRect(0,0,32,32);
+            return new THREE.Texture(c);
+        }
+        
+        const material = new THREE.PointsMaterial({
+            size: 1.5,
+            map: getTexture(),
+            transparent: true,
+            opacity: 0.8,
+            color: 0x00ffff,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+        material.map.needsUpdate = true;
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+
+        // --- 3. CONFIGURATION MEDIAPIPE (IA) ---
+        let handLandmarker = undefined;
+        let lastVideoTime = -1;
+        let results = undefined;
+        const video = document.getElementById("webcam");
+
+        // Fonction d'initialisation de l'IA
+        async function createHandLandmarker() {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+            );
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+            
+            // Une fois l'IA chargée, on lance la webcam
+            startWebcam();
+        }
+
+        function startWebcam() {
+            if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+                navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' } })
+                .then((stream) => {
+                    video.srcObject = stream;
+                    video.addEventListener("loadeddata", () => {
+                        document.getElementById("loading").style.display = "none";
+                        animate(); // On ne lance l'animation que quand tout est prêt
+                    });
+                });
+            }
+        }
+
+        createHandLandmarker();
+
+
+        // --- 4. BOUCLE D'ANIMATION ---
+        const clock = new THREE.Clock();
+        
+        // Variables pour lisser le mouvement de la main
+        let targetHandX = 9999;
+        let targetHandY = 9999;
+        let currentHandX = 9999;
+        let currentHandY = 9999;
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const time = clock.getElapsedTime();
+
+            // A. DETECTION DE LA MAIN (IA)
+            if (handLandmarker && video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                results = handLandmarker.detectForVideo(video, performance.now());
+            }
+
+            // Si une main est détectée
+            if (results && results.landmarks && results.landmarks.length > 0) {
+                // Le point 8 est le bout de l'index
+                const indexFinger = results.landmarks[0][8]; 
+                
+                // Conversion des coordonnées 2D (0 à 1) de la webcam vers l'espace 3D Three.js
+                // On inverse X (1 - x) pour l'effet miroir (bouger à droite va à droite)
+                const x = (1 - indexFinger.x - 0.5) * 200; // * 200 pour étendre sur la largeur
+                const y = -(indexFinger.y - 0.5) * 120;   // * 120 pour étendre sur la hauteur
+                
+                targetHandX = x;
+                targetHandY = y;
+            } else {
+                // Si pas de main, on éloigne la cible pour que les particules reviennent
+                targetHandX = 9999;
+                targetHandY = 9999;
+            }
+
+            // Lissage (Lerp) pour que le mouvement soit fluide
+            currentHandX += (targetHandX - currentHandX) * 0.1;
+            currentHandY += (targetHandY - currentHandY) * 0.1;
+
+            // Mise à jour du curseur rouge visuel
+            handCursor.position.set(currentHandX, currentHandY, 0);
+
+            // B. MISE A JOUR DES PARTICULES
+            const pos = particles.geometry.attributes.position.array;
+
+            for (let i = 0; i < particleCount; i++) {
+                const ix = i * 3;
+                const iy = i * 3 + 1;
+                const iz = i * 3 + 2;
+                const init = initialPositions[i];
+
+                // Mouvement de base (respiration)
+                pos[iy] = init.y + Math.sin(time + init.x * 0.05) * 2;
+
+                // Calcul de la distance avec la main (au lieu de la souris)
+                const dx = pos[ix] - currentHandX;
+                const dy = pos[iy] - currentHandY;
+                const dz = pos[iz] - 0; // On suppose que la main est à Z=0
+
+                const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+                const repulsionRadius = 40; // Rayon de répulsion
+
+                if (dist < repulsionRadius) {
+                    const force = (repulsionRadius - dist) / repulsionRadius;
+                    const angle = Math.atan2(dy, dx);
+                    
+                    // Explosion vers l'extérieur
+                    pos[ix] += Math.cos(angle) * force * 5;
+                    pos[iy] += Math.sin(angle) * force * 5;
+                    pos[iz] += dz * force * 0.5;
+                } else {
+                    // Retour élastique à la position initiale
+                    pos[ix] += (init.x - pos[ix]) * 0.08;
+                    pos[iy] += (init.y + Math.sin(time + init.x * 0.05) * 2 - pos[iy]) * 0.08;
+                    pos[iz] += (init.z - pos[iz]) * 0.08;
+                }
+            }
+            particles.geometry.attributes.position.needsUpdate = true;
+
+            // Changement de couleur dynamique
+            const hue = (time * 0.1) % 1;
+            particles.material.color.setHSL(hue, 0.7, 0.5);
+
+            renderer.render(scene, camera);
+        }
+
+        // Redimensionnement fenêtre
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+    </script>
+</body>
+</html>
